@@ -367,10 +367,14 @@ function buildTwistFlip() {
 
 // ---------------------------------------------------------------------------
 // Search. Budgets are node counts only, so the run is deterministic.
-const NODE_BUDGET = 15000000; // per cube, phase 1 + phase 2 together
-const RESCUE_BUDGET = 18000000; // per cube, when the budgeted search found nothing
-const P2_CAP = 300000; // nodes spent on one phase-1 solution's phase 2
-const K1 = 250; // phase-1 solutions collected per depth: the first few are
+// v2: budgets raised (the v1 run used only ~11 s of the 60 s wall, so the
+// node budget, not the wall, was the binding constraint), more phase-1
+// candidates are tried, and the phase-2 probe reaches further past the
+// heuristic, since the true phase-2 distance is often h2+5..8.
+const NODE_BUDGET = 40000000; // per cube, phase 1 + phase 2 together
+const RESCUE_BUDGET = 50000000; // per cube, when the budgeted search found nothing
+const P2_CAP = 1000000; // nodes spent on one phase-1 solution's phase 2
+const K1 = 1000; // phase-1 solutions collected per depth: the first few are
 // rarely the best, so many states are tried with a shallow phase-2 probe
 const MAX_D1 = 12;
 let nodes = 0;
@@ -473,7 +477,7 @@ function solvePhase2(cpI, epI, spI, maxDepth, startNodes, deep) {
   p2Abort = false;
   const h2 = Math.max(CP_D[cpI], EP_D[epI], SP_D[spI]);
   let best = null;
-  let lim = deep ? maxDepth : Math.min(maxDepth, h2 + 4);
+  let lim = deep ? maxDepth : Math.min(maxDepth, h2 + 6);
   const path = [];
   while (lim >= 0) {
     path.length = 0;
@@ -497,19 +501,27 @@ function solveCube(init, maxD1) {
     const out = [];
     dfs1(0, d1, -1, tw0, fl0, sl0, [], out);
     if (over) break;
+    // Try the most promising phase-1 states first (lowest lower bound on
+    // the total), so the best total is found early and the budget is spent
+    // where it pays.
+    const scored = [];
     for (const p1 of out) {
       if (d1 >= bestLen) break;
       const st = cloneState(init);
       for (const m of p1) applyMoveToState(st, m);
       const cpI = permIdx8(st.cp), epI = permIdx8ud(st.ep), spI = permIdx4(st.ep);
       const h2 = Math.max(CP_D[cpI], EP_D[epI], SP_D[spI]);
+      scored.push({ p1, d1, cpI, epI, spI, h2 });
       cands.push({ p1, d1, cpI, epI, spI, h2 });
-      const maxD2 = bestLen - d1 - 1;
+    }
+    scored.sort((a, b) => a.h2 - b.h2);
+    for (const c of scored) {
+      const maxD2 = bestLen - c.d1 - 1;
       if (maxD2 < 0) continue;
       const startNodes = nodes;
-      const p2 = solvePhase2(cpI, epI, spI, maxD2, startNodes, false);
+      const p2 = solvePhase2(c.cpI, c.epI, c.spI, maxD2, startNodes, false);
       if (p2) {
-        best = p1.concat(p2);
+        best = c.p1.concat(p2);
         bestLen = best.length;
         if (bestLen <= 14) return best;
       }
