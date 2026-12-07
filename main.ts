@@ -153,6 +153,57 @@ function applyMoveToState(st, m) {
   st.cp = ncp; st.co = nco; st.ep = nep; st.eo = neo;
 }
 
+function toFacelets(st) {
+  const out = new Array(54);
+  for (let i = 0; i < 6; i++) out[9 * i + 4] = FACES[i];
+  for (let i = 0; i < 8; i++) for (let n = 0; n < 3; n++) out[CORNER_FACELET[i][(n + st.co[i]) % 3]] = CORNER_COLOR[st.cp[i]][n];
+  for (let i = 0; i < 12; i++) for (let n = 0; n < 2; n++) out[EDGE_FACELET[i][(n + st.eo[i]) % 2]] = EDGE_COLOR[st.ep[i]][n];
+  return out.join('');
+}
+
+// ---------------------------------------------------------------------------
+// Whole-cube rotations, so the solver can try every phase-1 axis (UD, FB,
+// RL) and keep the shortest total. A rotation is a permutation of the 54
+// facelets, built from 3D geometry: each facelet has a position vector
+// (normal + right*(col-1) + down*(row-1)), the rotation matrix moves it,
+// and the result is read back in the target face's own frame. A move on
+// face g of the rotated cube is a move on face invFace[g] of the original.
+const FACE_N = [[0, 1, 0], [1, 0, 0], [0, 0, 1], [0, -1, 0], [-1, 0, 0], [0, 0, -1]];
+const FACE_R = [[1, 0, 0], [0, 0, -1], [1, 0, 0], [1, 0, 0], [0, 0, 1], [-1, 0, 0]];
+const FACE_D = [[0, 0, 1], [0, -1, 0], [0, -1, 0], [0, 0, -1], [0, -1, 0], [0, -1, 0]];
+function buildRotation(mat) {
+  const perm = new Array(54);
+  const faceMap = new Array(6);
+  for (let f = 0; f < 6; f++) {
+    const nn = mat(FACE_N[f]);
+    faceMap[f] = FACE_N.findIndex((v) => v[0] === nn[0] && v[1] === nn[1] && v[2] === nn[2]);
+    for (let r = 0; r < 3; r++) for (let c = 0; c < 3; c++) {
+      const p = [
+        FACE_N[f][0] + FACE_R[f][0] * (c - 1) + FACE_D[f][0] * (r - 1),
+        FACE_N[f][1] + FACE_R[f][1] * (c - 1) + FACE_D[f][1] * (r - 1),
+        FACE_N[f][2] + FACE_R[f][2] * (c - 1) + FACE_D[f][2] * (r - 1),
+      ];
+      const pp = mat(p);
+      const nf = faceMap[f];
+      const cc = 1 + pp[0] * FACE_R[nf][0] + pp[1] * FACE_R[nf][1] + pp[2] * FACE_R[nf][2];
+      const rr = 1 + pp[0] * FACE_D[nf][0] + pp[1] * FACE_D[nf][1] + pp[2] * FACE_D[nf][2];
+      perm[9 * f + 3 * r + c] = 9 * nf + 3 * rr + cc;
+    }
+  }
+  const invFace = new Array(6);
+  for (let f = 0; f < 6; f++) invFace[faceMap[f]] = f;
+  return { perm, faceMap, invFace };
+}
+function rotateState(st, rot) {
+  const s = toFacelets(st);
+  const s2 = new Array(54);
+  for (let i = 0; i < 54; i++) s2[rot.perm[i]] = s[i];
+  // Relabel the letters by pi so the centres are standard again: the
+  // rotated cube is the same physical cube with a different axis on UD.
+  const s3 = s2.map((ch) => FACES[rot.faceMap[FACES.indexOf(ch)]]).join('');
+  return fromFacelets(s3);
+}
+
 function cloneState(st) {
   return { cp: st.cp.slice(), co: st.co.slice(), ep: st.ep.slice(), eo: st.eo.slice() };
 }
@@ -257,6 +308,124 @@ function bfs(size, table, nMoves, start) {
   return dist;
 }
 
+// Combined phase-2 pruning tables: (corner perm, slice perm) and (UD-edge
+// perm, slice perm). Each dominates the max of its two separate tables, so
+// the phase-2 heuristic is much closer to the true distance and probes
+// finish instead of aborting on the node cap. Built by BFS over G1.
+let CPSP_D, EPSP_D;
+function buildCombined2() {
+  CPSP_D = new Uint8Array(40320 * 24).fill(255);
+  EPSP_D = new Uint8Array(40320 * 24).fill(255);
+  let q = new Int32Array(40320 * 24);
+  let head = 0, tail = 0;
+  CPSP_D[0] = 0; q[tail++] = 0;
+  while (head < tail) {
+    const s = q[head++];
+    const d = CPSP_D[s] + 1;
+    const cp = (s / 24) | 0, sp = s % 24;
+    const cb = cp * 10, sb = sp * 10;
+    for (let gi = 0; gi < 10; gi++) {
+      const ns = CP_M[cb + gi] * 24 + SP_M[sb + gi];
+      if (CPSP_D[ns] === 255) { CPSP_D[ns] = d; q[tail++] = ns; }
+    }
+  }
+  head = 0; tail = 0;
+  EPSP_D[0] = 0; q[tail++] = 0;
+  while (head < tail) {
+    const s = q[head++];
+    const d = EPSP_D[s] + 1;
+    const ep = (s / 24) | 0, sp = s % 24;
+    const eb = ep * 10, sb = sp * 10;
+    for (let gi = 0; gi < 10; gi++) {
+      const ns = EP_M[eb + gi] * 24 + SP_M[sb + gi];
+      if (EPSP_D[ns] === 255) { EPSP_D[ns] = d; q[tail++] = ns; }
+    }
+  }
+}
+
+// Phase-2 completion table: every G1 state within 6 moves of solved, with
+// its exact distance. Used in the last 6 plies of the phase-2 search, where
+// it prunes exactly instead of by a lower bound.
+let COMP;
+function buildCompletion() {
+  COMP = new Map();
+  COMP.set(0, 0);
+  let frontier = [0];
+  for (let d = 1; d <= 6; d++) {
+    const next = [];
+    for (const key of frontier) {
+      const sp = key % 24;
+      const ep = (((key / 24) | 0) % 40320);
+      const cp = ((key / (24 * 40320)) | 0);
+      const cb = cp * 10, eb = ep * 10, sb = sp * 10;
+      for (let gi = 0; gi < 10; gi++) {
+        const nk = (CP_M[cb + gi] * 40320 + EP_M[eb + gi]) * 24 + SP_M[sb + gi];
+        if (!COMP.has(nk)) { COMP.set(nk, d); next.push(nk); }
+      }
+    }
+    frontier = next;
+  }
+}
+
+// Phase-2 heuristic: the strongest lower bound available.
+function h2of(cpI, epI, spI) {
+  let h = CP_D[cpI];
+  if (EP_D[epI] > h) h = EP_D[epI];
+  if (SP_D[spI] > h) h = SP_D[spI];
+  const c = CPSP_D[cpI * 24 + spI];
+  if (c > h) h = c;
+  const e = EPSP_D[epI * 24 + spI];
+  if (e > h) h = e;
+  return h;
+}
+
+// Combined phase-1 pruning tables: (corner twist, slice) and (edge flip,
+// slice). Each dominates the max of its two separate tables, so the
+// phase-1 IDA* tree — the expensive part of enumeration — is pruned much
+// harder and far more phase-1 states are collected per node spent.
+let TWSL_D, FLSL_D;
+function buildCombined1() {
+  TWSL_D = new Uint8Array(2187 * 495).fill(255);
+  FLSL_D = new Uint8Array(2048 * 495).fill(255);
+  let q = new Int32Array(2187 * 495);
+  let head = 0, tail = 0;
+  TWSL_D[0] = 0; q[tail++] = 0;
+  while (head < tail) {
+    const s = q[head++];
+    const d = TWSL_D[s] + 1;
+    const tw = (s / 495) | 0, sl = s % 495;
+    const tb = tw * 18, sb = sl * 18;
+    for (let m = 0; m < 18; m++) {
+      const ns = TW_M[tb + m] * 495 + SL_M[sb + m];
+      if (TWSL_D[ns] === 255) { TWSL_D[ns] = d; q[tail++] = ns; }
+    }
+  }
+  q = new Int32Array(2048 * 495);
+  head = 0; tail = 0;
+  FLSL_D[0] = 0; q[tail++] = 0;
+  while (head < tail) {
+    const s = q[head++];
+    const d = FLSL_D[s] + 1;
+    const fl = (s / 495) | 0, sl = s % 495;
+    const fb = fl * 18, sb = sl * 18;
+    for (let m = 0; m < 18; m++) {
+      const ns = FL_M[fb + m] * 495 + SL_M[sb + m];
+      if (FLSL_D[ns] === 255) { FLSL_D[ns] = d; q[tail++] = ns; }
+    }
+  }
+}
+
+// Phase-1 heuristic: the strongest lower bound available.
+function h1of(tw, fl, sl) {
+  let h = TWFL_D[tw * 2048 + fl];
+  if (SL_D[sl] > h) h = SL_D[sl];
+  const a = TWSL_D[tw * 495 + sl];
+  if (a > h) h = a;
+  const b = FLSL_D[fl * 495 + sl];
+  if (b > h) h = b;
+  return h;
+}
+
 function buildTables() {
   TW_M = new Uint16Array(2187 * 18);
   for (let t = 0; t < 2187; t++) {
@@ -340,6 +509,9 @@ function buildTables() {
   EP_D = bfs(40320, EP_M, 10, 0);
   SP_D = bfs(24, SP_M, 10, 0);
   buildTwistFlip();
+  buildCombined1();
+  buildCombined2();
+  buildCompletion();
 }
 
 // Combined corner-twist + edge-flip distance table: state (twist, flip)
@@ -373,10 +545,15 @@ function buildTwistFlip() {
 // heuristic, since the true phase-2 distance is often h2+5..8.
 const NODE_BUDGET = 40000000; // per cube, phase 1 + phase 2 together
 const RESCUE_BUDGET = 50000000; // per cube, when the budgeted search found nothing
-const P2_CAP = 1000000; // nodes spent on one phase-1 solution's phase 2
-const K1 = 1000; // phase-1 solutions collected per depth: the first few are
+const P2_CAP = 2000000; // nodes spent on one phase-1 solution's phase 2
+const K1 = 30000; // phase-1 solutions collected per depth in total
 // rarely the best, so many states are tried with a shallow phase-2 probe
 const MAX_D1 = 12;
+const RESERVE = 3000000; // nodes kept back so a found best candidate can
+// always be recovered and a fallback probe can run, even when the search
+// itself has spent its budget
+let ENUM_PER_DEPTH = 12000000; // enumeration node allowance per phase-1 depth
+let enumLimit = Infinity, enumStop = false;
 let nodes = 0;
 let budget = NODE_BUDGET;
 let over = false;
@@ -393,13 +570,54 @@ for (let d = 0; d < MAXD; d++) {
   cand2.push({ gi: new Int8Array(10), h: new Int8Array(10), cp: new Int32Array(10), ep: new Int32Array(10), sp: new Int8Array(10) });
 }
 
-// Phase 1: IDA* to G1. Collects up to K1 solutions of exactly `limit` moves.
-// Moves are tried best-first (lowest resulting heuristic), which finds
-// solutions far earlier than a fixed move order.
-function dfs1(depth, limit, prevFace, tw, fl, sl, path, out) {
+// Two-sided phase-2 distance: exact d2 if <= maxD (max 9), else -1.
+// The candidate is expanded outward level by level while the 6-move
+// completion table is consulted: a state k moves from the candidate with
+// completion distance cd is d2 = k + cd. No hit within the levels means
+// d2 > maxD. Far cheaper than a phase-2 DFS per candidate, so tens of
+// thousands of phase-1 states can be evaluated instead of a few thousand.
+function d2mitm(cpI, epI, spI, maxD) {
+  const key0 = (cpI * 40320 + epI) * 24 + spI;
+  let best = Infinity;
+  const d0 = COMP.get(key0);
+  if (d0 !== undefined) best = d0;
+  if (maxD <= 6 || best === 0) return best === Infinity ? -1 : best;
+  let frontier = [key0];
+  const seen = new Set([key0]);
+  for (let k = 1; k <= maxD - 6; k++) {
+    const next = [];
+    for (const key of frontier) {
+      const sp = key % 24;
+      const ep = (((key / 24) | 0) % 40320);
+      const cp = ((key / (24 * 40320)) | 0);
+      const cb = cp * 10, eb = ep * 10, sb = sp * 10;
+      for (let gi = 0; gi < 10; gi++) {
+        nodes++;
+        if (nodes > budget) { over = true; return -1; }
+        const nk = (CP_M[cb + gi] * 40320 + EP_M[eb + gi]) * 24 + SP_M[sb + gi];
+        if (seen.has(nk)) continue;
+        seen.add(nk);
+        const cd = COMP.get(nk);
+        if (cd !== undefined && cd + k < best) best = cd + k;
+        next.push(nk);
+      }
+    }
+    frontier = next;
+    if (frontier.length === 0 || k + 1 >= best) break;
+  }
+  return best === Infinity ? -1 : best;
+}
+
+// Phase 1: IDA* to G1. Collects up to `cap` solutions of exactly `limit`
+// moves. When firstMove >= 0, only that move is tried first (used to
+// spread collection across the tree instead of taking the first `cap`
+// solutions of one DFS, which are near-duplicates sharing long prefixes).
+// Moves are tried best-first (lowest resulting heuristic).
+function dfs1(depth, limit, prevFace, tw, fl, sl, path, out, firstMove, cap) {
   nodes++;
+  if (nodes > enumLimit) { enumStop = true; return; }
   if (nodes > budget) { over = true; return; }
-  const h = Math.max(TWFL_D[tw * 2048 + fl], SL_D[sl]);
+  const h = h1of(tw, fl, sl);
   if (depth + h > limit) return;
   if (depth === limit) {
     if (tw === 0 && fl === 0 && sl === 0) out.push(path.slice());
@@ -409,10 +627,11 @@ function dfs1(depth, limit, prevFace, tw, fl, sl, path, out) {
   let n = 0;
   for (let m = 0; m < 18; m++) {
     const f = (m / 3) | 0;
+    if (depth === 0 && firstMove >= 0 && m !== firstMove) continue;
     if (f === prevFace) continue;
     if (prevFace >= 0 && OPP[prevFace] === f && f < prevFace) continue;
     const ntw = TW_M[tw * 18 + m], nfl = FL_M[fl * 18 + m], nsl = SL_M[sl * 18 + m];
-    const hh = Math.max(TWFL_D[ntw * 2048 + nfl], SL_D[nsl]);
+    const hh = h1of(ntw, nfl, nsl);
     let j = n;
     while (j > 0 && C.h[j - 1] > hh) {
       C.m[j] = C.m[j - 1]; C.h[j] = C.h[j - 1]; C.tw[j] = C.tw[j - 1]; C.fl[j] = C.fl[j - 1]; C.sl[j] = C.sl[j - 1];
@@ -423,9 +642,9 @@ function dfs1(depth, limit, prevFace, tw, fl, sl, path, out) {
   }
   for (let i = 0; i < n; i++) {
     path.push(C.m[i]);
-    dfs1(depth + 1, limit, (C.m[i] / 3) | 0, C.tw[i], C.fl[i], C.sl[i], path, out);
+    dfs1(depth + 1, limit, (C.m[i] / 3) | 0, C.tw[i], C.fl[i], C.sl[i], path, out, firstMove, cap);
     path.pop();
-    if (over || out.length >= K1) return;
+    if (over || out.length >= cap) return;
   }
 }
 
@@ -439,7 +658,14 @@ function dfs2(depth, limit, prevFace, cpI, epI, spI, path) {
   if (nodes - p2Start > P2_CAP) { p2Abort = true; return false; }
   if (cpI === 0 && epI === 0 && spI === 0) return true;
   if (depth === limit) return false;
-  const h = Math.max(CP_D[cpI], EP_D[epI], SP_D[spI]);
+  let h = h2of(cpI, epI, spI);
+  if (limit - depth <= 6) {
+    // Exact distance in the endgame: prune exactly, or accept the exact
+    // value (the completion table holds every state within 6 of solved).
+    const cd = COMP.get((cpI * 40320 + epI) * 24 + spI);
+    if (cd === undefined || cd > limit - depth) return false;
+    h = cd;
+  }
   if (depth + h > limit) return false;
   const C = cand2[depth];
   let n = 0;
@@ -449,7 +675,7 @@ function dfs2(depth, limit, prevFace, cpI, epI, spI, path) {
     if (f === prevFace) continue;
     if (prevFace >= 0 && OPP[prevFace] === f && f < prevFace) continue;
     const ncp = CP_M[cpI * 10 + gi], nep = EP_M[epI * 10 + gi], nsp = SP_M[spI * 10 + gi];
-    const hh = Math.max(CP_D[ncp], EP_D[nep], SP_D[nsp]);
+    const hh = h2of(ncp, nep, nsp);
     let j = n;
     while (j > 0 && C.h[j - 1] > hh) {
       C.gi[j] = C.gi[j - 1]; C.h[j] = C.h[j - 1]; C.cp[j] = C.cp[j - 1]; C.ep[j] = C.ep[j - 1]; C.sp[j] = C.sp[j - 1];
@@ -472,74 +698,110 @@ function dfs2(depth, limit, prevFace, cpI, epI, spI, path) {
 // a good total; states needing longer are skipped (other phase-1 states are
 // cheaper to try). Deep (deep=true): start at maxDepth and shorten
 // top-down; expensive, so only used as a fallback when no solution exists.
+let _probes = 0, _aborts = 0, _fails = 0, _succ = 0;
 function solvePhase2(cpI, epI, spI, maxDepth, startNodes, deep) {
+  _probes++;
   p2Start = startNodes;
   p2Abort = false;
-  const h2 = Math.max(CP_D[cpI], EP_D[epI], SP_D[spI]);
+  const h2 = h2of(cpI, epI, spI);
   let best = null;
-  let lim = deep ? maxDepth : Math.min(maxDepth, h2 + 6);
+  let lim = deep ? maxDepth : Math.min(maxDepth, h2 + 8);
   const path = [];
   while (lim >= 0) {
     path.length = 0;
     p2Abort = false;
-    if (!dfs2(0, lim, -1, cpI, epI, spI, path)) return best;
+    if (!dfs2(0, lim, -1, cpI, epI, spI, path)) {
+      if (p2Abort) _aborts++; else if (best) _succ++; else _fails++;
+      return best;
+    }
     best = path.slice();
     if (best.length === 0) return best;
     if (over) return best;
     lim = best.length - 1;
   }
+  if (best) _succ++;
   return best;
 }
 
-function solveCube(init, maxD1) {
+function solveCube(init, maxD1, targetLen = 23) {
   const tw0 = twistIdx(init.co), fl0 = flipIdx(init.eo), sl0 = sliceIdx(init.ep);
-  const h0 = Math.max(TWFL_D[tw0 * 2048 + fl0], SL_D[sl0]);
-  let best = null;
-  let bestLen = 23;
-  const cands = []; // phase-1 states tried, for the deep fallback
+  const h0 = h1of(tw0, fl0, sl0);
+  let bestLen = targetLen;
+  let bestCand = null; // {p1, cpI, epI, spI, d2}
+  const allCands = []; // every phase-1 state seen, for the probe fallback
+  // First moves ordered by resulting phase-1 heuristic, best first, so
+  // good totals are found early and tighten the bound for the rest.
+  const fmOrder = [];
+  for (let m = 0; m < 18; m++) {
+    const ntw = TW_M[tw0 * 18 + m], nfl = FL_M[fl0 * 18 + m], nsl = SL_M[sl0 * 18 + m];
+    fmOrder.push({ m, h: h1of(ntw, nfl, nsl) });
+  }
+  fmOrder.sort((a, b) => a.h - b.h);
+  const perFirst = Math.max(50, Math.ceil(K1 / 18));
   for (let d1 = h0; d1 <= maxD1 && d1 < bestLen; d1++) {
-    const out = [];
-    dfs1(0, d1, -1, tw0, fl0, sl0, [], out);
-    if (over) break;
-    // Try the most promising phase-1 states first (lowest lower bound on
-    // the total), so the best total is found early and the budget is spent
-    // where it pays.
-    const scored = [];
-    for (const p1 of out) {
-      if (d1 >= bestLen) break;
-      const st = cloneState(init);
-      for (const m of p1) applyMoveToState(st, m);
-      const cpI = permIdx8(st.cp), epI = permIdx8ud(st.ep), spI = permIdx4(st.ep);
-      const h2 = Math.max(CP_D[cpI], EP_D[epI], SP_D[spI]);
-      scored.push({ p1, d1, cpI, epI, spI, h2 });
-      cands.push({ p1, d1, cpI, epI, spI, h2 });
-    }
-    scored.sort((a, b) => a.h2 - b.h2);
-    for (const c of scored) {
-      const maxD2 = bestLen - c.d1 - 1;
-      if (maxD2 < 0) continue;
-      const startNodes = nodes;
-      const p2 = solvePhase2(c.cpI, c.epI, c.spI, maxD2, startNodes, false);
-      if (p2) {
-        best = c.p1.concat(p2);
-        bestLen = best.length;
-        if (bestLen <= 14) return best;
+    if (nodes > budget - RESERVE) break;
+    const cands = [];
+    for (const fm of fmOrder) {
+      const out = [];
+      enumStop = false;
+      enumLimit = nodes + Math.ceil(ENUM_PER_DEPTH / 18);
+      dfs1(0, d1, -1, tw0, fl0, sl0, [], out, fm.m, perFirst);
+      if (over) break;
+      for (const p1 of out) {
+        const st = cloneState(init);
+        for (const mm of p1) applyMoveToState(st, mm);
+        const cpI = permIdx8(st.cp), epI = permIdx8ud(st.ep), spI = permIdx4(st.ep);
+        const c = { p1, d1, cpI, epI, spI, h2: h2of(cpI, epI, spI) };
+        cands.push(c);
+        allCands.push(c);
       }
       if (over) break;
     }
     if (over) break;
+    // Evaluate most promising first; skip any that cannot beat bestLen.
+    // d1 is fixed here, so sorting by h2 also sorts by the lower bound.
+    cands.sort((a, b) => a.h2 - b.h2);
+    for (const c of cands) {
+      if (c.d1 + c.h2 >= bestLen) break;
+      if (nodes > budget - RESERVE) break;
+      const d2 = d2mitm(c.cpI, c.epI, c.spI, Math.min(9, bestLen - c.d1 - 1));
+      if (d2 >= 0 && c.d1 + d2 < bestLen) {
+        bestCand = { p1: c.p1, cpI: c.cpI, epI: c.epI, spI: c.spI, d2 };
+        bestLen = c.d1 + d2;
+        if (bestLen <= 15) break;
+      }
+      if (over) break;
+    }
+    if (over || bestLen <= 15) break;
   }
-  if (!best && cands.length > 0) {
-    // Deep fallback: no solution at all yet, so spend real work on the
-    // most promising states (lowest lower bound on the total) to get one.
-    cands.sort((a, b) => (a.d1 + a.h2) - (b.d1 + b.h2));
-    for (const c of cands.slice(0, 12)) {
+  // The search budget is spent; the reserve now pays for recovery.
+  budget += RESERVE;
+  over = false;
+  if (bestCand) {
+    // Recover the actual phase-2 moves for the best candidate (exact
+    // length known, so one bounded DFS finds them).
+    p2Start = nodes;
+    p2Abort = false;
+    const path = [];
+    if (dfs2(0, bestCand.d2, -1, bestCand.cpI, bestCand.epI, bestCand.spI, path)) {
+      return bestCand.p1.concat(path);
+    }
+  }
+  if (targetLen < 23) return null; // an incumbent already exists: only a
+  // strictly better total was worth finding, and the two-sided search
+  // found none, so there is nothing to fall back to.
+  if (allCands.length > 0) {
+    // Fallback: the two-sided evaluation found nothing (every candidate's
+    // phase 2 is longer than 9), so probe the most promising states the
+    // old way to get any solution at all.
+    allCands.sort((a, b) => (a.d1 + a.h2) - (b.d1 + b.h2));
+    for (const c of allCands.slice(0, 40)) {
       const p2 = solvePhase2(c.cpI, c.epI, c.spI, 22 - c.d1, nodes, true);
-      if (p2) { best = c.p1.concat(p2); bestLen = best.length; break; }
+      if (p2) return c.p1.concat(p2);
       if (over) break;
     }
   }
-  return best;
+  return null;
 }
 
 // ---------------------------------------------------------------------------
@@ -548,25 +810,64 @@ const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
 buildTables();
+// Whole-cube rotations: identity (UD axis), then the two rotations that
+// put the FB and RL axes on UD. Verified below by rotating the solved
+// cube: a bad rotation would not parse back as a cube.
+const ROTATIONS = [null];
+{
+  const rx = buildRotation(([x, y, z]) => [x, -z, y]);
+  const rz = buildRotation(([x, y, z]) => [y, -x, z]);
+  const solved = 'UUUUUUUUURRRRRRRRRFFFFFFFFFDDDDDDDDDLLLLLLLLLBBBBBBBBB';
+  for (const rot of [rx, rz]) {
+    const s2 = new Array(54);
+    for (let i = 0; i < 54; i++) s2[rot.perm[i]] = solved[i];
+    const s3 = s2.map((ch) => FACES[rot.faceMap[FACES.indexOf(ch)]]).join('');
+    if (s3 === solved) ROTATIONS.push(rot);
+    else console.error('rotation rejected');
+  }
+}
 for (const id of readdirSync(I).sort()) {
   const text = readFileSync(join(I, id, 'cube.txt'), 'utf8').trim();
   const cube = fromFacelets(text);
   let moves = [];
   if (cube) {
-    nodes = 0;
-    over = false;
-    budget = NODE_BUDGET;
-    let sol = solveCube(cube, MAX_D1);
-    if (!sol) {
-      // Rescue: same search with a larger (still node-counted) budget and a
-      // deeper phase 1, so the instance is answered. Deterministic: still
-      // no clock, no randomness.
+    // Try every phase-1 axis and keep the shortest solution. Axis 0 gets
+    // the full budget; the other axes get a smaller one, since they only
+    // need to beat the best already found. Two skip rules keep the wall
+    // down: extra axes are skipped once the best is 19 or shorter (on the
+    // practice set every axis win came from a cube at 20+), and axis 2 is
+    // skipped when axis 1 already improved the best (diminishing returns).
+    let improvedByAxis1 = false;
+    for (let ax = 0; ax < ROTATIONS.length; ax++) {
+      if (ax > 0 && moves.length > 0 && moves.length <= 19) break;
+      if (ax === 2 && improvedByAxis1) break;
+      const bestBefore = moves.length;
+      const rot = ROTATIONS[ax];
+      const st = ax === 0 ? cube : rotateState(cube, rot);
+      if (!st) continue;
       nodes = 0;
       over = false;
-      budget = RESCUE_BUDGET;
-      sol = solveCube(cube, 13);
+      budget = ax === 0 ? NODE_BUDGET : 15000000;
+      ENUM_PER_DEPTH = ax === 0 ? 12000000 : 4000000;
+      const target = moves.length === 0 ? 23 : moves.length;
+      let sol = solveCube(st, MAX_D1, target);
+      if (!sol) {
+        // Rescue: same search with a larger (still node-counted) budget,
+        // so the instance is answered. Deterministic: still no clock,
+        // no randomness.
+        nodes = 0;
+        over = false;
+        budget = RESCUE_BUDGET;
+        sol = solveCube(st, MAX_D1, target);
+      }
+      if (sol) {
+        const mapped = ax === 0 ? sol : sol.map((m) => rot.invFace[(m / 3) | 0] * 3 + (m % 3));
+        if (moves.length === 0 || mapped.length < moves.length) moves = mapped;
+      }
+      if (ax === 1 && bestBefore > 0 && moves.length < bestBefore) improvedByAxis1 = true;
+      _probes = _aborts = _fails = _succ = 0;
+      if (moves.length > 0 && moves.length <= 15) break; // near par: good enough
     }
-    moves = sol ?? [];
   }
   mkdirSync(join(O, id), { recursive: true });
   writeFileSync(join(O, id, 'solution.txt'), moves.map(moveName).join(' ') + '\n');
